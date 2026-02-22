@@ -1,0 +1,5 @@
+.claude/
+.venv/
+.vtkey
+*.sqlite
+__pycache__/
