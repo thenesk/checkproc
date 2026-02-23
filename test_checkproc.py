@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sqlite3
@@ -1089,3 +1090,101 @@ class TestRateLimit:
         ], monkeypatch)
         assert code == 0
         assert 7 in sleep_args
+
+
+# ---------------------------------------------------------------------------
+# JSON output tests
+# ---------------------------------------------------------------------------
+
+class TestJsonOutput:
+    def test_json_clean(self, tmp_keyfile, fake_unsigned_exe, monkeypatch, capsys):
+        monkeypatch.setattr("checkproc.collect_processes", lambda **kw: {
+            fake_unsigned_exe: [(100, "app")]
+        })
+        monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
+        monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
+        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: (0, 70))
+        monkeypatch.setattr("checkproc.DEFAULT_RATE_LIMIT_DELAY", 0)
+
+        code = run_main([
+            "--keyfile", tmp_keyfile, "--db", ":memory:", "--json",
+        ], monkeypatch)
+        assert code == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["detections"] == []
+        assert data["summary"]["queried"] == 1
+        assert data["summary"]["total_executables"] == 1
+
+    def test_json_flagged(self, tmp_keyfile, fake_unsigned_exe, monkeypatch, capsys):
+        monkeypatch.setattr("checkproc.collect_processes", lambda **kw: {
+            fake_unsigned_exe: [(100, "malware")]
+        })
+        monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
+        monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
+        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: (5, 70))
+        monkeypatch.setattr("checkproc.DEFAULT_RATE_LIMIT_DELAY", 0)
+
+        code = run_main([
+            "--keyfile", tmp_keyfile, "--db", ":memory:", "--json",
+        ], monkeypatch)
+        assert code == 1
+        data = json.loads(capsys.readouterr().out)
+        assert len(data["detections"]) == 1
+        det = data["detections"][0]
+        assert det["path"] == fake_unsigned_exe
+        assert det["sha256"] == FAKE_HASH
+        assert det["engines_flagged"] == 5
+        assert det["engines_total"] == 70
+        assert det["processes"] == [{"pid": 100, "name": "malware"}]
+        assert "virustotal.com" in det["vt_link"]
+
+    def test_json_not_found(self, tmp_keyfile, fake_unsigned_exe, monkeypatch, capsys):
+        monkeypatch.setattr("checkproc.collect_processes", lambda **kw: {
+            fake_unsigned_exe: [(100, "app")]
+        })
+        monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
+        monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
+        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: "not_found")
+        monkeypatch.setattr("checkproc.DEFAULT_RATE_LIMIT_DELAY", 0)
+
+        code = run_main([
+            "--keyfile", tmp_keyfile, "--db", ":memory:", "--json",
+        ], monkeypatch)
+        assert code == 0
+        data = json.loads(capsys.readouterr().out)
+        assert fake_unsigned_exe in data["not_found"]
+
+    def test_json_implies_quiet(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["checkproc", "--json"])
+        args = checkproc.parse_args()
+        assert args.json is True
+
+
+# ---------------------------------------------------------------------------
+# Cache close safety test
+# ---------------------------------------------------------------------------
+
+class TestCacheClose:
+    def test_cache_closed_on_api_key_error(self, tmp_path, fake_unsigned_exe, monkeypatch):
+        """Cache should be closed even if get_api_key calls sys.exit."""
+        db_path = str(tmp_path / "test.sqlite")
+        bad_keyfile = str(tmp_path / "nonexistent_key")
+
+        monkeypatch.setattr("checkproc.collect_processes", lambda **kw: {
+            fake_unsigned_exe: [(100, "app")]
+        })
+        monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
+        monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
+
+        close_calls = []
+        original_close = checkproc.CacheDB.close
+        def tracking_close(self):
+            close_calls.append(True)
+            original_close(self)
+        monkeypatch.setattr("checkproc.CacheDB.close", tracking_close)
+
+        code = run_main([
+            "--keyfile", bad_keyfile, "--db", db_path,
+        ], monkeypatch)
+        assert code == 1
+        assert len(close_calls) == 1

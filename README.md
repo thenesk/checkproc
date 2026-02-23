@@ -37,6 +37,7 @@ sudo ./checkproc.sh --network-only # only processes with network connections
 ./checkproc.sh --kill             # prompt to kill flagged processes
 ./checkproc.sh --kill --yes       # kill flagged processes without prompting
 ./checkproc.sh -q                 # quiet mode, only output detections
+./checkproc.sh --json             # machine-readable JSON output
 ./checkproc.sh --imsg +15551234567  # send detections via iMessage
 ```
 
@@ -61,6 +62,7 @@ Example — full scan skipping Cryptex binaries, re-checking stale cache entries
 | `--max-age HOURS` | Re-check cached entries older than this many hours |
 | `-f`, `--force` | Ignore cache and re-check all binaries |
 | `-q`, `--quiet` | Only print output when detections are found |
+| `--json` | Output results as JSON (implies `--quiet`) |
 | `--submit` | Prompt to upload binaries not found in the VT database |
 | `-y`, `--yes` | Skip confirmation prompts (used with `--submit` and/or `--kill`) |
 | `--kill` | Kill processes whose executables are flagged as malicious |
