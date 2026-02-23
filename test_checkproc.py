@@ -226,10 +226,10 @@ class TestQueryVirustotal:
         result = checkproc.query_virustotal(FAKE_HASH, "key")
         assert result == (5, 70)
 
-    def test_404_returns_none(self, monkeypatch):
+    def test_404_returns_not_found(self, monkeypatch):
         monkeypatch.setattr("requests.get",
                             MagicMock(return_value=make_vt_response(404)))
-        assert checkproc.query_virustotal(FAKE_HASH, "key") is None
+        assert checkproc.query_virustotal(FAKE_HASH, "key") == "not_found"
 
     def test_rate_limit_retries(self, monkeypatch):
         responses = [make_vt_response(429), make_vt_response(200, VT_CLEAN)]
@@ -244,23 +244,42 @@ class TestQueryVirustotal:
     def test_connection_error_retries(self, monkeypatch):
         mock_get = MagicMock(side_effect=requests.exceptions.ConnectionError())
         monkeypatch.setattr("requests.get", mock_get)
+        sleep_args = []
+        monkeypatch.setattr("time.sleep", lambda s: sleep_args.append(s))
 
         result = checkproc.query_virustotal(FAKE_HASH, "key")
         assert result is None
         assert mock_get.call_count == checkproc.MAX_VT_RETRIES
+        # Backoff sleeps: 5, 10, 15, 20 (no sleep after last attempt)
+        assert sleep_args == [5 * i for i in range(1, checkproc.MAX_VT_RETRIES)]
+
+    def test_timeout_error_retries_with_backoff(self, monkeypatch):
+        mock_get = MagicMock(side_effect=requests.exceptions.Timeout())
+        monkeypatch.setattr("requests.get", mock_get)
+        sleep_args = []
+        monkeypatch.setattr("time.sleep", lambda s: sleep_args.append(s))
+
+        result = checkproc.query_virustotal(FAKE_HASH, "key")
+        assert result is None
+        assert mock_get.call_count == checkproc.MAX_VT_RETRIES
+        assert sleep_args == [5 * i for i in range(1, checkproc.MAX_VT_RETRIES)]
 
     def test_server_error_retries_then_gives_up(self, monkeypatch):
         mock_get = MagicMock(return_value=make_vt_response(500))
         monkeypatch.setattr("requests.get", mock_get)
+        sleep_args = []
+        monkeypatch.setattr("time.sleep", lambda s: sleep_args.append(s))
 
         result = checkproc.query_virustotal(FAKE_HASH, "key")
         assert result is None
         assert mock_get.call_count == checkproc.MAX_VT_RETRIES
+        assert sleep_args == [5 * i for i in range(1, checkproc.MAX_VT_RETRIES)]
 
     def test_server_error_then_success(self, monkeypatch):
         responses = [make_vt_response(500), make_vt_response(200, VT_CLEAN)]
         mock_get = MagicMock(side_effect=responses)
         monkeypatch.setattr("requests.get", mock_get)
+        monkeypatch.setattr("time.sleep", lambda s: None)
 
         result = checkproc.query_virustotal(FAKE_HASH, "key")
         assert result == (0, 70)
@@ -394,6 +413,26 @@ class TestProcessEnumeration:
         ], monkeypatch)
         assert code == 0
         assert collected_kw["filter_paths"] == {real_exe}
+
+    def test_filter_paths_matches_unresolved_exe(self, tmp_path, monkeypatch):
+        """--path symlink: if exe differs from realpath, match the original exe too."""
+        real_exe = str(tmp_path / "real_binary")
+        symlink_exe = str(tmp_path / "link_binary")
+        # Create files so os.path.isfile works
+        with open(real_exe, "w") as f:
+            f.write("x")
+        os.symlink(real_exe, symlink_exe)
+
+        # Process reports symlink as exe; filter_paths contains only the symlink
+        fake_proc = MagicMock()
+        fake_proc.info = {"pid": 42, "name": "app", "exe": symlink_exe}
+        monkeypatch.setattr("psutil.process_iter", lambda attrs: [fake_proc])
+        monkeypatch.setattr("checkproc.get_network_pids", lambda: set())
+
+        result = checkproc.collect_processes(filter_paths={symlink_exe})
+        # The real_exe key should be present because exe (symlink) matched
+        assert real_exe in result
+        assert result[real_exe] == [(42, "app")]
 
     def test_skip_cryptex(self, tmp_keyfile, monkeypatch):
         cryptex_exe = "/System/Volumes/Preboot/Cryptexes/OS/usr/bin/something"
@@ -595,7 +634,7 @@ class TestSubmit:
         })
         monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
         monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
-        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: None)
+        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: "not_found")
         monkeypatch.setattr("checkproc.DEFAULT_RATE_LIMIT_DELAY", 0)
         monkeypatch.setattr("time.sleep", lambda s: None)
 
@@ -643,7 +682,7 @@ class TestSubmit:
         })
         monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
         monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
-        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: None)
+        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: "not_found")
         monkeypatch.setattr("checkproc.DEFAULT_RATE_LIMIT_DELAY", 0)
         monkeypatch.setattr("time.sleep", lambda s: None)
         monkeypatch.setattr("checkproc.submit_to_virustotal",
@@ -684,8 +723,78 @@ class TestSubmit:
     def test_submit_to_virustotal_connection_error(self, fake_unsigned_exe, monkeypatch):
         monkeypatch.setattr("requests.post",
                             MagicMock(side_effect=requests.exceptions.ConnectionError()))
+        monkeypatch.setattr("time.sleep", lambda s: None)
         result = checkproc.submit_to_virustotal(fake_unsigned_exe, "key")
         assert result is None
+
+    def test_submit_retries_on_connection_error(self, fake_unsigned_exe, monkeypatch):
+        responses = [
+            requests.exceptions.ConnectionError(),
+            MagicMock(status_code=200, json=MagicMock(return_value={"data": {"id": "a-1"}})),
+        ]
+        mock_post = MagicMock(side_effect=responses)
+        monkeypatch.setattr("requests.post", mock_post)
+        sleep_args = []
+        monkeypatch.setattr("time.sleep", lambda s: sleep_args.append(s))
+
+        result = checkproc.submit_to_virustotal(fake_unsigned_exe, "key")
+        assert result == "a-1"
+        assert mock_post.call_count == 2
+        assert sleep_args == [5]
+
+    def test_submit_retries_on_server_error(self, fake_unsigned_exe, monkeypatch):
+        resp_500 = MagicMock()
+        resp_500.status_code = 500
+        resp_ok = MagicMock()
+        resp_ok.status_code = 200
+        resp_ok.json.return_value = {"data": {"id": "a-2"}}
+        mock_post = MagicMock(side_effect=[resp_500, resp_ok])
+        monkeypatch.setattr("requests.post", mock_post)
+        sleep_args = []
+        monkeypatch.setattr("time.sleep", lambda s: sleep_args.append(s))
+
+        result = checkproc.submit_to_virustotal(fake_unsigned_exe, "key")
+        assert result == "a-2"
+        assert mock_post.call_count == 2
+        assert sleep_args == [5]
+
+    def test_submit_gives_up_after_max_retries(self, fake_unsigned_exe, monkeypatch):
+        monkeypatch.setattr("requests.post",
+                            MagicMock(side_effect=requests.exceptions.Timeout()))
+        monkeypatch.setattr("time.sleep", lambda s: None)
+
+        result = checkproc.submit_to_virustotal(fake_unsigned_exe, "key")
+        assert result is None
+
+    def test_submit_no_retry_on_4xx(self, fake_unsigned_exe, monkeypatch):
+        resp = MagicMock()
+        resp.status_code = 403
+        mock_post = MagicMock(return_value=resp)
+        monkeypatch.setattr("requests.post", mock_post)
+
+        result = checkproc.submit_to_virustotal(fake_unsigned_exe, "key")
+        assert result is None
+        assert mock_post.call_count == 1
+
+    def test_vt_error_skips_submit(self, tmp_keyfile, fake_unsigned_exe, monkeypatch, capsys):
+        """When VT query returns None (error), should not offer --submit."""
+        monkeypatch.setattr("checkproc.collect_processes", lambda **kw: {
+            fake_unsigned_exe: [(100, "app")]
+        })
+        monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
+        monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
+        monkeypatch.setattr("checkproc.query_virustotal", lambda *a, **kw: None)
+        monkeypatch.setattr("checkproc.DEFAULT_RATE_LIMIT_DELAY", 0)
+        upload_mock = MagicMock()
+        monkeypatch.setattr("checkproc.submit_to_virustotal", upload_mock)
+
+        code = run_main([
+            "--keyfile", tmp_keyfile, "--db", ":memory:", "--submit", "--yes",
+        ], monkeypatch)
+        assert code == 0
+        upload_mock.assert_not_called()
+        out = capsys.readouterr().out
+        assert "VT query failed" in out
 
 
 # ---------------------------------------------------------------------------

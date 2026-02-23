@@ -188,7 +188,7 @@ def collect_processes(
             if skip_cryptex and exe.startswith(CRYPTEX_PREFIX):
                 continue
             real_exe = os.path.realpath(exe)
-            if filter_paths is not None and real_exe not in filter_paths:
+            if filter_paths is not None and real_exe not in filter_paths and exe not in filter_paths:
                 continue
             exes.setdefault(real_exe, []).append((info["pid"], info["name"]))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -202,8 +202,14 @@ def collect_processes(
 
 def query_virustotal(
     sha256: str, api_key: str, timeout: int = DEFAULT_HTTP_TIMEOUT,
-) -> tuple[int, int] | None:
-    """Query VT for a hash. Returns (malicious_count, engines_total) or None."""
+) -> tuple[int, int] | str | None:
+    """Query VT for a hash.
+
+    Returns:
+        (malicious_count, engines_total) on success,
+        "not_found" if the hash is not in VT (404),
+        None on error (retries exhausted).
+    """
     for attempt in range(1, MAX_VT_RETRIES + 1):
         try:
             resp = requests.get(
@@ -216,15 +222,17 @@ def query_virustotal(
                   f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
             if attempt == MAX_VT_RETRIES:
                 return None
+            time.sleep(5 * attempt)
             continue
         except requests.exceptions.Timeout:
             print(f"  [request timed out after {timeout}s "
                   f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
             if attempt == MAX_VT_RETRIES:
                 return None
+            time.sleep(5 * attempt)
             continue
         if resp.status_code == 404:
-            return None
+            return "not_found"
         if resp.status_code == 429:
             if attempt == MAX_VT_RETRIES:
                 print(f"  [rate limited — giving up after {MAX_VT_RETRIES} retries]",
@@ -239,6 +247,7 @@ def query_virustotal(
                   f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
             if attempt == MAX_VT_RETRIES:
                 return None
+            time.sleep(5 * attempt)
             continue
         stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
         return stats["malicious"], sum(stats.values())
@@ -263,25 +272,38 @@ def submit_to_virustotal(
               f"({file_size / 1024 / 1024:.1f} MB > 32 MB)]", file=sys.stderr)
         return None
 
-    try:
-        with open(path, "rb") as f:
-            resp = requests.post(
-                VT_API_URL,
-                headers={"x-apikey": api_key},
-                files={"file": (os.path.basename(path), f)},
-                timeout=timeout,
-            )
-        if resp.status_code >= 400:
-            print(f"  [upload failed: HTTP {resp.status_code}]", file=sys.stderr)
+    for attempt in range(1, MAX_VT_RETRIES + 1):
+        try:
+            with open(path, "rb") as f:
+                resp = requests.post(
+                    VT_API_URL,
+                    headers={"x-apikey": api_key},
+                    files={"file": (os.path.basename(path), f)},
+                    timeout=timeout,
+                )
+            if resp.status_code >= 500:
+                print(f"  [upload HTTP {resp.status_code} "
+                      f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
+                if attempt == MAX_VT_RETRIES:
+                    return None
+                time.sleep(5 * attempt)
+                continue
+            if resp.status_code >= 400:
+                print(f"  [upload failed: HTTP {resp.status_code}]", file=sys.stderr)
+                return None
+            return resp.json()["data"]["id"]
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            print(f"  [upload failed: {e} "
+                  f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
+            if attempt == MAX_VT_RETRIES:
+                return None
+            time.sleep(5 * attempt)
+            continue
+        except (OSError, KeyError) as e:
+            print(f"  [upload failed: {e}]", file=sys.stderr)
             return None
-        return resp.json()["data"]["id"]
-    except (requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout) as e:
-        print(f"  [upload failed: {e}]", file=sys.stderr)
-        return None
-    except (OSError, KeyError) as e:
-        print(f"  [upload failed: {e}]", file=sys.stderr)
-        return None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +593,8 @@ def main() -> None:
         result = query_virustotal(sha256, api_key, timeout=args.timeout)
 
         if result is None:
+            log(f"  Result:  {YELLOW}VT query failed (retries exhausted){RESET}")
+        elif result == "not_found":
             log(f"  Result:  {YELLOW}Not found in VirusTotal database{RESET}")
             not_found_paths.append(exe_path)
 
