@@ -245,13 +245,20 @@ def query_virustotal(
                   f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
             time.sleep(60)
             continue
-        if resp.status_code >= 400:
+        if resp.status_code in (401, 403):
+            print(f"  [HTTP {resp.status_code} — bad or unauthorized API key]",
+                  file=sys.stderr)
+            return None
+        if resp.status_code >= 500:
             print(f"  [HTTP {resp.status_code} "
                   f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
             if attempt == MAX_VT_RETRIES:
                 return None
             time.sleep(5 * attempt)
             continue
+        if resp.status_code >= 400:
+            print(f"  [HTTP {resp.status_code}]", file=sys.stderr)
+            return None
         stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
         return stats["malicious"], sum(stats.values())
     return None
@@ -390,7 +397,7 @@ def confirm_kill(path: str, proc_count: int, auto_yes: bool) -> bool:
         return True
     try:
         answer = input(
-            f"  Kill {proc_count} process(es) for {path}? [y/N] "
+            f"  Kill {proc_count} {_plural(proc_count, 'process', 'processes')} for {path}? [y/N] "
         )
         return answer.strip().lower() == "y"
     except EOFError:
@@ -482,154 +489,137 @@ def parse_args() -> argparse.Namespace:
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Pluralization helper
 # ---------------------------------------------------------------------------
 
-def main() -> None:
-    args = parse_args()
+def _plural(n: int, singular: str, plural: str | None = None) -> str:
+    if plural is None:
+        plural = singular + "s"
+    return singular if n == 1 else plural
+
+
+# ---------------------------------------------------------------------------
+# Scan loop
+# ---------------------------------------------------------------------------
+
+def scan_executables(
+    args: argparse.Namespace,
+    exes: dict[str, list[tuple[int, str]]],
+    cache: CacheDB,
+    log: callable,
+) -> tuple[
+    list[tuple[str, str, int, int, list[tuple[int, str]]]],
+    list[str],
+    int, int, int,
+]:
+    """Scan each executable: check signature, cache, and VT.
+
+    Returns (flagged, not_found_paths, cached_count, queried_count, submitted_count).
+    """
     api_key: str | None = None
-    if args.json:
-        args.quiet = True
-    quiet = args.quiet
+    flagged: list[tuple[str, str, int, int, list[tuple[int, str]]]] = []
+    not_found_paths: list[str] = []
+    cached_count = 0
+    queried_count = 0
+    submitted_count = 0
+    api_calls = 0
 
-    def log(msg: str = "") -> None:
-        if not quiet:
-            print(msg)
+    for i, (exe_path, procs) in enumerate(sorted(exes.items()), 1):
+        pids_str = ", ".join(str(p) for p, _ in procs) if procs else "(not running)"
+        log(f"[{i}/{len(exes)}] {exe_path}")
+        log(f"  PIDs:    {pids_str}")
 
-    # Open cache
-    cache = CacheDB(args.db)
+        # Hash
+        sha256 = sha256_of_file(exe_path)
+        if sha256 is None:
+            log("  Result:  SKIP (unreadable)")
+            log()
+            continue
 
-    try:
-        # Collect processes
-        filter_pids = set(args.pid) if args.pid else None
-        filter_paths = {os.path.realpath(p) for p in args.path} if args.path else None
+        log(f"  SHA-256: {sha256}")
 
-        if filter_pids or filter_paths:
-            scope = "filtered"
-        elif args.network_only:
-            scope = "network-connected"
+        # Signature check
+        signed = verify_codesign(exe_path)
+        if signed:
+            log(f"  Signed:  {GREEN}Valid{RESET}")
+            if not args.check_signed:
+                log(f"  Result:  Skipped (trusted signature)")
+                log()
+                continue
         else:
-            scope = "running"
+            log(f"  Signed:  {YELLOW}No valid signature{RESET}")
 
-        log(f"Collecting {scope} processes...")
-        exes = collect_processes(
-            network_only=args.network_only,
-            filter_pids=filter_pids,
-            filter_paths=filter_paths,
-            skip_cryptex=args.skip_cryptex,
-        )
-
-        # Warn about --pid values that didn't match
-        if filter_pids:
-            found_pids: set[int] = set()
-            for procs in exes.values():
-                for pid, _ in procs:
-                    found_pids.add(pid)
-            for pid in sorted(filter_pids - found_pids):
-                print(f"Warning: PID {pid} not found among running processes",
-                      file=sys.stderr)
-
-        # --path: add non-running binaries
-        if filter_paths:
-            for path in sorted(filter_paths - set(exes)):
-                if os.path.isfile(path):
-                    exes[path] = []
+        # Cache lookup (unless --force)
+        if not args.force:
+            row = cache.lookup(sha256, max_age_hours=args.max_age)
+            if row is not None:
+                engines_flagged = row["engines_flagged"]
+                engines_total = row["engines_total"]
+                if engines_flagged > 0:
+                    log(f"  Result:  {RED}{engines_flagged}/{engines_total} "
+                        f"engines flagged [CACHED]{RESET}")
+                    flagged.append((exe_path, sha256, engines_flagged, engines_total, procs))
                 else:
-                    print(f"Warning: Path not found: {path}", file=sys.stderr)
-
-        log(f"Found {len(exes)} unique executable(s).\n")
-        log("Checking signatures and querying VirusTotal...")
-        log("-" * 72)
-
-        flagged: list[tuple[str, str, int, int, list[tuple[int, str]]]] = []
-        not_found_paths: list[str] = []
-        cached_count = 0
-        queried_count = 0
-        submitted_count = 0
-        api_calls = 0
-
-        for i, (exe_path, procs) in enumerate(sorted(exes.items()), 1):
-            pids_str = ", ".join(str(p) for p, _ in procs) if procs else "(not running)"
-            log(f"[{i}/{len(exes)}] {exe_path}")
-            log(f"  PIDs:    {pids_str}")
-
-            # Hash
-            sha256 = sha256_of_file(exe_path)
-            if sha256 is None:
-                log("  Result:  SKIP (unreadable)")
+                    log(f"  Result:  {GREEN}0/{engines_total} clean [CACHED]{RESET}")
+                cached_count += 1
                 log()
                 continue
 
-            log(f"  SHA-256: {sha256}")
+        # Query VirusTotal
+        if api_key is None:
+            api_key = get_api_key(args.keyfile)
+        if api_calls > 0:
+            time.sleep(args.rate_limit)
+        api_calls += 1
+        queried_count += 1
 
-            # Signature check
-            signed = verify_codesign(exe_path)
-            if signed:
-                log(f"  Signed:  {GREEN}Valid{RESET}")
-                if not args.check_signed:
-                    log(f"  Result:  Skipped (trusted signature)")
-                    log()
-                    continue
-            else:
-                log(f"  Signed:  {YELLOW}No valid signature{RESET}")
+        result = query_virustotal(sha256, api_key, timeout=args.timeout)
 
-            # Cache lookup (unless --force)
-            if not args.force:
-                row = cache.lookup(sha256, max_age_hours=args.max_age)
-                if row is not None:
-                    engines_flagged = row["engines_flagged"]
-                    engines_total = row["engines_total"]
-                    if engines_flagged > 0:
-                        log(f"  Result:  {RED}{engines_flagged}/{engines_total} "
-                            f"engines flagged [CACHED]{RESET}")
-                        flagged.append((exe_path, sha256, engines_flagged, engines_total, procs))
-                    else:
-                        log(f"  Result:  {GREEN}0/{engines_total} clean [CACHED]{RESET}")
-                    cached_count += 1
-                    log()
-                    continue
+        if result is None:
+            log(f"  Result:  {YELLOW}VT query failed (retries exhausted){RESET}")
+        elif result == "not_found":
+            log(f"  Result:  {YELLOW}Not found in VirusTotal database{RESET}")
+            not_found_paths.append(exe_path)
 
-            # Query VirusTotal
-            if api_key is None:
-                api_key = get_api_key(args.keyfile)
-            if api_calls > 0:
+            if args.submit and confirm_upload(exe_path, args.yes):
                 time.sleep(args.rate_limit)
-            api_calls += 1
-            queried_count += 1
-
-            result = query_virustotal(sha256, api_key, timeout=args.timeout)
-
-            if result is None:
-                log(f"  Result:  {YELLOW}VT query failed (retries exhausted){RESET}")
-            elif result == "not_found":
-                log(f"  Result:  {YELLOW}Not found in VirusTotal database{RESET}")
-                not_found_paths.append(exe_path)
-
-                if args.submit and confirm_upload(exe_path, args.yes):
-                    if api_calls > 0:
-                        time.sleep(args.rate_limit)
-                    api_calls += 1
-                    analysis_id = submit_to_virustotal(
-                        exe_path, api_key, timeout=args.timeout,
-                    )
-                    if analysis_id:
-                        submitted_count += 1
-                        log(f"  Submitted: https://www.virustotal.com/gui/file-analysis/{analysis_id}")
-                        cache.delete(sha256)
+                api_calls += 1
+                analysis_id = submit_to_virustotal(
+                    exe_path, api_key, timeout=args.timeout,
+                )
+                if analysis_id:
+                    submitted_count += 1
+                    log(f"  Submitted: https://www.virustotal.com/gui/file-analysis/{analysis_id}")
+                    cache.delete(sha256)
+        else:
+            vt_flagged, vt_total = result
+            cache.store(sha256, vt_total, vt_flagged)
+            if vt_flagged > 0:
+                log(f"  Result:  {RED}{vt_flagged}/{vt_total} engines flagged [FLAGGED]{RESET}")
+                flagged.append((exe_path, sha256, vt_flagged, vt_total, procs))
             else:
-                vt_flagged, vt_total = result
-                cache.store(sha256, vt_total, vt_flagged)
-                if vt_flagged > 0:
-                    log(f"  Result:  {RED}{vt_flagged}/{vt_total} engines flagged [FLAGGED]{RESET}")
-                    flagged.append((exe_path, sha256, vt_flagged, vt_total, procs))
-                else:
-                    log(f"  Result:  {GREEN}0/{vt_total} clean{RESET}")
+                log(f"  Result:  {GREEN}0/{vt_total} clean{RESET}")
 
-            log()
+        log()
 
-    finally:
-        cache.close()
+    return flagged, not_found_paths, cached_count, queried_count, submitted_count
 
+
+# ---------------------------------------------------------------------------
+# Report output
+# ---------------------------------------------------------------------------
+
+def print_report(
+    args: argparse.Namespace,
+    exes: dict[str, list[tuple[int, str]]],
+    flagged: list[tuple[str, str, int, int, list[tuple[int, str]]]],
+    not_found_paths: list[str],
+    cached_count: int,
+    queried_count: int,
+    submitted_count: int,
+    log: callable,
+) -> None:
+    """Print JSON or human-readable report, handle --kill and --imsg."""
     # JSON output
     if args.json:
         json_result = {
@@ -653,7 +643,7 @@ def main() -> None:
             },
         }
         print(json.dumps(json_result, indent=2))
-        sys.exit(1 if flagged else 0)
+        return
 
     # Summary
     log("=" * 72)
@@ -720,13 +710,13 @@ def main() -> None:
                     elif status == "stuck":
                         stuck_count += 1
             if killed_count:
-                print(f"  Killed {killed_count} process(es).")
+                print(f"  Killed {killed_count} {_plural(killed_count, 'process', 'processes')}.")
             if gone_count:
-                print(f"  {gone_count} process(es) already exited.")
+                print(f"  {gone_count} {_plural(gone_count, 'process', 'processes')} already exited.")
             if failed_count:
-                print(f"  Failed to kill {failed_count} process(es) (try sudo).")
+                print(f"  Failed to kill {failed_count} {_plural(failed_count, 'process', 'processes')} (try sudo).")
             if stuck_count:
-                print(f"  {stuck_count} process(es) did not terminate.")
+                print(f"  {stuck_count} {_plural(stuck_count, 'process', 'processes')} did not terminate.")
 
         # iMessage
         if args.imsg:
@@ -742,8 +732,83 @@ def main() -> None:
     else:
         log("No malicious executables detected.")
 
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    args = parse_args()
+    if args.json:
+        args.quiet = True
+    quiet = args.quiet
+
+    def log(msg: str = "") -> None:
+        if not quiet:
+            print(msg)
+
+    # Open cache
+    cache = CacheDB(args.db)
+
+    try:
+        # Collect processes
+        filter_pids = set(args.pid) if args.pid else None
+        filter_paths = {os.path.realpath(p) for p in args.path} if args.path else None
+
+        if filter_pids or filter_paths:
+            scope = "filtered"
+        elif args.network_only:
+            scope = "network-connected"
+        else:
+            scope = "running"
+
+        log(f"Collecting {scope} processes...")
+        exes = collect_processes(
+            network_only=args.network_only,
+            filter_pids=filter_pids,
+            filter_paths=filter_paths,
+            skip_cryptex=args.skip_cryptex,
+        )
+
+        # Warn about --pid values that didn't match
+        if filter_pids:
+            found_pids: set[int] = set()
+            for procs in exes.values():
+                for pid, _ in procs:
+                    found_pids.add(pid)
+            for pid in sorted(filter_pids - found_pids):
+                print(f"Warning: PID {pid} not found among running processes",
+                      file=sys.stderr)
+
+        # --path: add non-running binaries
+        if filter_paths:
+            for path in sorted(filter_paths - set(exes)):
+                if os.path.isfile(path):
+                    exes[path] = []
+                else:
+                    print(f"Warning: Path not found: {path}", file=sys.stderr)
+
+        log(f"Found {len(exes)} unique executable(s).\n")
+        log("Checking signatures and querying VirusTotal...")
+        log("-" * 72)
+
+        flagged, not_found_paths, cached_count, queried_count, submitted_count = \
+            scan_executables(args, exes, cache, log)
+
+    finally:
+        cache.close()
+
+    print_report(
+        args, exes, flagged, not_found_paths,
+        cached_count, queried_count, submitted_count, log,
+    )
+
     sys.exit(1 if flagged else 0)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)

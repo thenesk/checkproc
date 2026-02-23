@@ -286,6 +286,30 @@ class TestQueryVirustotal:
         assert result == (0, 70)
         assert mock_get.call_count == 2
 
+    def test_401_no_retry(self, monkeypatch):
+        mock_get = MagicMock(return_value=make_vt_response(401))
+        monkeypatch.setattr("requests.get", mock_get)
+
+        result = checkproc.query_virustotal(FAKE_HASH, "key")
+        assert result is None
+        assert mock_get.call_count == 1
+
+    def test_403_no_retry(self, monkeypatch):
+        mock_get = MagicMock(return_value=make_vt_response(403))
+        monkeypatch.setattr("requests.get", mock_get)
+
+        result = checkproc.query_virustotal(FAKE_HASH, "key")
+        assert result is None
+        assert mock_get.call_count == 1
+
+    def test_other_4xx_no_retry(self, monkeypatch):
+        mock_get = MagicMock(return_value=make_vt_response(400))
+        monkeypatch.setattr("requests.get", mock_get)
+
+        result = checkproc.query_virustotal(FAKE_HASH, "key")
+        assert result is None
+        assert mock_get.call_count == 1
+
     def test_timeout_passed_to_requests(self, monkeypatch):
         mock_get = MagicMock(return_value=make_vt_response(200, VT_CLEAN))
         monkeypatch.setattr("requests.get", mock_get)
@@ -567,7 +591,7 @@ class TestKill:
         ], monkeypatch)
         assert code == 1
         out = capsys.readouterr().out
-        assert "Killed 2 process(es)." in out
+        assert "Killed 2 processes." in out
 
     def test_kill_handles_gone(self, tmp_keyfile, fake_unsigned_exe, monkeypatch, capsys):
         self._setup_flagged(monkeypatch, fake_unsigned_exe, tmp_keyfile)
@@ -578,7 +602,7 @@ class TestKill:
         ], monkeypatch)
         assert code == 1
         out = capsys.readouterr().out
-        assert "2 process(es) already exited" in out
+        assert "2 processes already exited" in out
 
     def test_kill_handles_denied(self, tmp_keyfile, fake_unsigned_exe, monkeypatch, capsys):
         self._setup_flagged(monkeypatch, fake_unsigned_exe, tmp_keyfile)
@@ -589,7 +613,7 @@ class TestKill:
         ], monkeypatch)
         assert code == 1
         out = capsys.readouterr().out
-        assert "Failed to kill 2 process(es) (try sudo)" in out
+        assert "Failed to kill 2 processes (try sudo)" in out
 
     def test_no_kill_without_flag(self, tmp_keyfile, fake_unsigned_exe, monkeypatch):
         self._setup_flagged(monkeypatch, fake_unsigned_exe, tmp_keyfile)
