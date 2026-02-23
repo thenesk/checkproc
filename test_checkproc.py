@@ -801,6 +801,33 @@ class TestSubmit:
         assert result is None
         assert mock_post.call_count == 1
 
+    def test_submit_rate_limit_retries(self, fake_unsigned_exe, monkeypatch):
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_ok = MagicMock()
+        resp_ok.status_code = 200
+        resp_ok.json.return_value = {"data": {"id": "a-3"}}
+        mock_post = MagicMock(side_effect=[resp_429, resp_ok])
+        monkeypatch.setattr("requests.post", mock_post)
+        sleep_args = []
+        monkeypatch.setattr("time.sleep", lambda s: sleep_args.append(s))
+
+        result = checkproc.submit_to_virustotal(fake_unsigned_exe, "key")
+        assert result == "a-3"
+        assert mock_post.call_count == 2
+        assert 60 in sleep_args
+
+    def test_submit_rate_limit_gives_up(self, fake_unsigned_exe, monkeypatch):
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        mock_post = MagicMock(return_value=resp_429)
+        monkeypatch.setattr("requests.post", mock_post)
+        monkeypatch.setattr("time.sleep", lambda s: None)
+
+        result = checkproc.submit_to_virustotal(fake_unsigned_exe, "key")
+        assert result is None
+        assert mock_post.call_count == checkproc.MAX_VT_RETRIES
+
     def test_vt_error_skips_submit(self, tmp_keyfile, fake_unsigned_exe, monkeypatch, capsys):
         """When VT query returns None (error), should not offer --submit."""
         monkeypatch.setattr("checkproc.collect_processes", lambda **kw: {

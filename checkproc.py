@@ -26,6 +26,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 import psutil
@@ -88,7 +89,7 @@ class CacheDB:
     )
 
     def __init__(self, path: str):
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, timeout=5)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute(self.SCHEMA)
         self.conn.commit()
@@ -183,7 +184,7 @@ def collect_processes(
             info = proc.info
             if network_only and info["pid"] not in net_pids:
                 continue
-            if filter_pids and info["pid"] not in filter_pids:
+            if filter_pids is not None and info["pid"] not in filter_pids:
                 continue
             exe = info.get("exe")
             if not exe or not os.path.isfile(exe):
@@ -288,6 +289,15 @@ def submit_to_virustotal(
                     files={"file": (os.path.basename(path), f)},
                     timeout=timeout,
                 )
+            if resp.status_code == 429:
+                if attempt == MAX_VT_RETRIES:
+                    print(f"  [upload rate limited — giving up after "
+                          f"{MAX_VT_RETRIES} retries]", file=sys.stderr)
+                    return None
+                print(f"  [upload rate limited — waiting 60s "
+                      f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
+                time.sleep(60)
+                continue
             if resp.status_code >= 500:
                 print(f"  [upload HTTP {resp.status_code} "
                       f"(attempt {attempt}/{MAX_VT_RETRIES})]", file=sys.stderr)
@@ -506,7 +516,7 @@ def scan_executables(
     args: argparse.Namespace,
     exes: dict[str, list[tuple[int, str]]],
     cache: CacheDB,
-    log: callable,
+    log: Callable[[str], None],
 ) -> tuple[
     list[tuple[str, str, int, int, list[tuple[int, str]]]],
     list[str],
@@ -617,7 +627,7 @@ def print_report(
     cached_count: int,
     queried_count: int,
     submitted_count: int,
-    log: callable,
+    log: Callable[[str], None],
 ) -> None:
     """Print JSON or human-readable report, handle --kill and --imsg."""
     # JSON output
@@ -655,7 +665,7 @@ def print_report(
     if summary_parts:
         log("  " + ", ".join(summary_parts))
 
-    log(f"\n  {len(flagged)} detection(s)")
+    log(f"\n  {len(flagged)} {_plural(len(flagged), 'detection')}")
     if not_found_paths:
         log(f"  {len(not_found_paths)} not in VirusTotal database")
     if submitted_count:
@@ -676,9 +686,10 @@ def print_report(
 
     log()
 
-    # Detections report
+    # Detections report (always printed, even in --quiet mode)
     if flagged:
-        print(f"{RED}⚠  {len(flagged)} executable(s) flagged as malicious:{RESET}\n")
+        n = len(flagged)
+        print(f"{RED}⚠  {n} {_plural(n, 'executable')} flagged as malicious:{RESET}\n")
         for exe_path, sha256, mal, total, procs in flagged:
             names = ", ".join(f"{name} (PID {pid})" for pid, name in procs)
             print(f"  {exe_path}")
@@ -723,7 +734,7 @@ def print_report(
             summary_lines = []
             for exe_path, sha256, mal, total, procs in flagged:
                 summary_lines.append(f"{exe_path}: {mal}/{total}")
-            message = f"checkproc: {len(flagged)} detection(s) — " + "; ".join(summary_lines)
+            message = f"checkproc: {len(flagged)} {_plural(len(flagged), 'detection')} — " + "; ".join(summary_lines)
             ok = send_imessage(args.imsg, message)
             if ok:
                 log(f"  iMessage sent to {args.imsg}")
@@ -795,13 +806,13 @@ def main() -> None:
         flagged, not_found_paths, cached_count, queried_count, submitted_count = \
             scan_executables(args, exes, cache, log)
 
+        print_report(
+            args, exes, flagged, not_found_paths,
+            cached_count, queried_count, submitted_count, log,
+        )
+
     finally:
         cache.close()
-
-    print_report(
-        args, exes, flagged, not_found_paths,
-        cached_count, queried_count, submitted_count, log,
-    )
 
     sys.exit(1 if flagged else 0)
 
