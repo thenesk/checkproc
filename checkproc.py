@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -260,7 +261,11 @@ def query_virustotal(
         if resp.status_code >= 400:
             print(f"  [HTTP {resp.status_code}]", file=sys.stderr)
             return None
-        stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
+        try:
+            stats = resp.json()["data"]["attributes"]["last_analysis_stats"]
+        except (KeyError, ValueError) as e:
+            print(f"  [unexpected VT response: {e}]", file=sys.stderr)
+            return None
         return stats["malicious"], sum(stats.values())
     return None
 
@@ -752,6 +757,13 @@ def main() -> None:
     args = parse_args()
     if args.json:
         args.quiet = True
+
+    if args.network_only and os.geteuid() != 0:
+        print(f"Error: --network-only requires root privileges to see all connections.",
+              file=sys.stderr)
+        print(f"  sudo {shlex.join(sys.argv)}", file=sys.stderr)
+        sys.exit(1)
+
     quiet = args.quiet
 
     def log(msg: str = "") -> None:

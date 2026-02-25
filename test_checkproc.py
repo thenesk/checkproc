@@ -319,6 +319,22 @@ class TestQueryVirustotal:
         _, kwargs = mock_get.call_args
         assert kwargs["timeout"] == 10
 
+    def test_malformed_json_returns_none(self, monkeypatch):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": {"attributes": {}}}
+        monkeypatch.setattr("requests.get", MagicMock(return_value=resp))
+
+        assert checkproc.query_virustotal(FAKE_HASH, "key") is None
+
+    def test_invalid_json_returns_none(self, monkeypatch):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.side_effect = ValueError("bad json")
+        monkeypatch.setattr("requests.get", MagicMock(return_value=resp))
+
+        assert checkproc.query_virustotal(FAKE_HASH, "key") is None
+
 
 # ---------------------------------------------------------------------------
 # Process enumeration tests
@@ -369,6 +385,7 @@ class TestProcessEnumeration:
         monkeypatch.setattr("checkproc.collect_processes", fake_collect)
         monkeypatch.setattr("checkproc.sha256_of_file", lambda p: FAKE_HASH)
         monkeypatch.setattr("checkproc.verify_codesign", lambda p: False)
+        monkeypatch.setattr("os.geteuid", lambda: 0)
         vt_calls = []
         def fake_vt(*a, **kw):
             vt_calls.append(True)
